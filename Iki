@@ -1,0 +1,1691 @@
+#!/usr/bin/env python3
+"""
+PriorityBot 3.0 - rule-based programming and administrative assistant.
+
+What it does
+------------
+1. Programming helper: classifies problems, parses tracebacks (Python,
+   JavaScript/Node, Java, SQL, shell) and gives precise, step-by-step fixes.
+2. Priority ranking driven by the user: user priority, deadline, priority
+   mode (balanced / urgency / impact / speed) and transparent score reasons.
+3. Administrative helper: playbooks for paperwork, payments, permits,
+   correspondence and appointments.
+4. Scheduler: agenda, overlap and tight-gap detection (using durations),
+   and free-slot search.
+5. Local JSON persistence with atomic writes and corrupt-file protection.
+
+No AI models, no network access, and no code from the user is ever executed.
+Standard library only (Python 3.9+).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import textwrap
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from typing import Iterable, Optional
+
+# ============================================================================
+# 1. CONFIGURATION
+# ============================================================================
+
+APP_NAME = "PriorityBot"
+VERSION = "3.0.0"
+DEFAULT_DATA_FILE = Path("prioritybot_data.json")
+
+LINE_WIDTH = 72
+WORKDAY_START = time(9, 0)
+WORKDAY_END = time(17, 0)
+MIN_GAP = timedelta(minutes=15)  # gaps shorter than this are flagged
+FALLBACK_DURATION_MIN = 30
+CATEGORY_DURATION_MIN = {"APPOINTMENT": 60}
+
+STATUS_PENDING = "PENDING"
+STATUS_COMPLETED = "COMPLETED"
+
+CATEGORY_TERMS: dict[str, tuple[str, ...]] = {
+    "PROGRAMMING": (
+        "code", "coding", "program", "programming", "script", "function",
+        "variable", "compile", "compiler", "debug", "bug", "error",
+        "exception", "traceback", "stack trace", "stacktrace", "crash",
+        "syntax", "python", "javascript", "typescript", "java", "sql", "api",
+        "git", "server", "database", "deploy", "deployment", "segfault",
+        "segmentation fault", "npm", "pip", "node",
+    ),
+    "ADMIN": (
+        "paperwork", "document", "form", "application", "apply", "sign",
+        "signature", "approval", "approve", "permit", "license", "licence",
+        "visa", "passport", "registration", "register", "certificate",
+        "submit", "letter", "email", "mail", "reply", "follow up",
+        "follow-up", "report", "contract", "request", "office", "insurance",
+        "renew", "renewal", "procedure",
+    ),
+    "APPOINTMENT": (
+        "appointment", "meeting", "interview", "visit", "booking",
+        "reservation", "session", "consultation", "checkup", "check-up",
+        "conference", "dentist", "doctor", "zoom", "call", "catch up",
+    ),
+    "DEADLINE": (
+        "deadline", "due", "exam", "quiz", "midterm", "hand in", "turn in",
+        "assignment", "last day", "expires", "expiry", "overdue", "cutoff",
+        "cut-off", "no later than", "eod",
+    ),
+    "FINANCE": (
+        "invoice", "bill", "pay", "payment", "payroll", "salary", "budget",
+        "expense", "tax", "refund", "rent", "loan", "money", "transfer",
+        "fee", "debt",
+    ),
+    "BLOCKER": (
+        "blocked", "blocker", "blocking", "stuck", "unable to", "outage",
+        "not working", "doesn't work", "does not work", "broken",
+        "production down", "site down", "cannot proceed", "can't proceed",
+        "waiting for", "waiting on",
+    ),
+    "LEARNING": (
+        "learn", "study", "tutorial", "course", "book", "reading", "practice",
+        "lesson", "training", "understand", "research",
+    ),
+    "DECISION": (
+        "decide", "deciding", "decision", "choose", "choice", "compare",
+        "comparison", "should i", "which one", "what should",
+    ),
+    "HEALTH": (
+        "sick", "ill", "pain", "tired", "exhausted", "fatigue", "sleep",
+        "anxiety", "stress", "health", "headache", "fever", "burnout",
+    ),
+}
+
+BASE_SCORES = {
+    "BLOCKER": 80, "DEADLINE": 75, "APPOINTMENT": 65, "HEALTH": 65,
+    "PROGRAMMING": 60, "ADMIN": 55, "FINANCE": 55, "DECISION": 45,
+    "LEARNING": 35, "OTHER": 30,
+}
+
+URGENCY_TERMS = (
+    "urgent", "urgently", "asap", "immediately", "right away", "now",
+    "emergency", "critical", "as soon as possible", "hurry",
+)
+IMPACT_TERMS = (
+    "important", "blocking", "production", "everything", "all users",
+    "customers", "customer", "revenue", "essential", "major", "key",
+    "can't work", "cannot work",
+)
+SPEED_TERMS = (
+    "quick", "quickly", "simple", "easy", "minor", "small", "trivial",
+    "few minutes",
+)
+
+URGENCY_BONUS = 15
+IMPACT_BONUS = 15
+SPEED_BONUS = 10
+
+PRIORITY_MODES = {
+    "balanced": {"urgency": 1.0, "impact": 1.0, "speed": 1.0},
+    "urgency": {"urgency": 1.6, "impact": 0.7, "speed": 0.5},
+    "impact": {"urgency": 0.7, "impact": 1.6, "speed": 0.5},
+    "speed": {"urgency": 0.6, "impact": 0.6, "speed": 1.8},
+}
+
+USER_PRIORITY_BONUS = {"critical": 30, "high": 20, "normal": 0, "low": -20}
+
+
+# ============================================================================
+# 2. TEXT UTILITIES
+# ============================================================================
+
+_DIGIT_MAP = str.maketrans(
+    "\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669"
+    "\u06f0\u06f1\u06f2\u06f3\u06f4\u06f5\u06f6\u06f7\u06f8\u06f9",
+    "0123456789" * 2,
+)
+
+
+def normalize_text(text: str) -> str:
+    """Lowercase, unify apostrophes and digits (Arabic-Indic -> ASCII)."""
+    text = text.translate(_DIGIT_MAP)
+    text = text.replace("\u2019", "'").replace("\u2018", "'")
+    return re.sub(r"[ \t]+", " ", text).lower().strip()
+
+
+def compile_terms(terms: Iterable[str]) -> re.Pattern[str]:
+    """Whole-word (with simple inflection) matcher for a set of terms."""
+    ordered = sorted(set(terms), key=len, reverse=True)
+    alternatives = "|".join(
+        r"\s+".join(re.escape(part) for part in term.split())
+        for term in ordered
+    )
+    return re.compile(
+        rf"(?<!\w)(?:{alternatives})(?:s|es|ed|d|ing)?(?!\w)", re.IGNORECASE
+    )
+
+
+CATEGORY_PATTERNS = {
+    category: compile_terms(terms) for category, terms in CATEGORY_TERMS.items()
+}
+URGENCY_RX = compile_terms(URGENCY_TERMS)
+IMPACT_RX = compile_terms(IMPACT_TERMS)
+SPEED_RX = compile_terms(SPEED_TERMS)
+
+
+def truncate(text: str, limit: int) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 3].rstrip() + "..."
+
+
+def wrap(text: str, indent: int = 0, hanging: Optional[int] = None) -> str:
+    sub = indent if hanging is None else hanging
+    return textwrap.fill(
+        " ".join(text.split()),
+        width=LINE_WIDTH,
+        initial_indent=" " * indent,
+        subsequent_indent=" " * sub,
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+
+
+# ============================================================================
+# 3. DATE, TIME AND DURATION PARSING
+# ============================================================================
+
+MONTHS = {
+    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+    "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7,
+    "jul": 7, "august": 8, "aug": 8, "september": 9, "sept": 9, "sep": 9,
+    "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12,
+    "dec": 12,
+}
+WEEKDAYS = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+_MONTH_ALT = "|".join(sorted(MONTHS, key=len, reverse=True))
+_WEEKDAY_ALT = "|".join(WEEKDAYS)
+
+_DATE_ISO = re.compile(r"(?<![\d-])(\d{4})-(\d{1,2})-(\d{1,2})(?![\d-])")
+_DATE_NUM = re.compile(r"(?<![\d/.-])(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})(?!\d)")
+_DATE_MD = re.compile(
+    rf"(?<!\w)({_MONTH_ALT})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?"
+    rf"(?:,?\s+(\d{{4}}))?(?!\d)"
+)
+_DATE_DM = re.compile(
+    rf"(?<!\d)(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MONTH_ALT})\b\.?"
+    rf"(?:,?\s+(\d{{4}}))?"
+)
+_IN_N = re.compile(r"\bin\s+(\d+)\s+(day|week|month)s?\b")
+_RELATIVE = (
+    (re.compile(r"\bday after tomorrow\b"), 2),
+    (re.compile(r"\b(?:tomorrow|tmrw|tmr)\b"), 1),
+    (re.compile(r"\b(?:today|tonight|this (?:morning|afternoon|evening))\b"), 0),
+    (re.compile(r"\bnext week\b"), 7),
+    (re.compile(r"\bnext month\b"), 30),
+)
+_END_OF_WEEK = re.compile(r"\b(?:end of (?:the )?week|eow)\b")
+_END_OF_MONTH = re.compile(r"\bend of (?:the )?month\b")
+_WEEKDAY = re.compile(rf"\b(?:(next|this)\s+)?({_WEEKDAY_ALT})\b")
+
+_TIME_24 = re.compile(
+    r"(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?!\d)(?:\s*(am|pm)\b)?"
+)
+_TIME_12 = re.compile(r"(?<![\d:./-])(1[0-2]|0?[1-9])\s*(am|pm)\b")
+_NOON = re.compile(r"\b(?:noon|midday)\b")
+
+_DURATION_FOR = re.compile(
+    r"\b(?:for|lasting|lasts)\s+(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?)\b"
+)
+_DURATION_ADJ = re.compile(
+    r"\b(\d+(?:\.\d+)?)[- ]?(hours?|hrs?|minutes?|mins?)[- ]?(?:long\s+)?"
+    r"(?:meeting|call|session|appointment|interview|class|lecture|workshop)\b"
+)
+_MINUTES_ONLY = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(h|hr|hrs|hours?|m|min|mins|minutes?)?"
+)
+
+
+@dataclass(frozen=True)
+class When:
+    day: Optional[date] = None
+    at: Optional[time] = None
+    minutes: Optional[int] = None
+
+
+def _safe_ymd(year: int, month: int, day: int) -> Optional[date]:
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _month_day(month: int, day: int, year: Optional[str], today: date) -> Optional[date]:
+    if year:
+        return _safe_ymd(int(year), month, day)
+    found = _safe_ymd(today.year, month, day)
+    if found is not None and found < today - timedelta(days=90):
+        found = _safe_ymd(today.year + 1, month, day)
+    return found
+
+
+def _end_of_month(today: date) -> date:
+    first_next = (today.replace(day=28) + timedelta(days=4)).replace(day=1)
+    return first_next - timedelta(days=1)
+
+
+def parse_date(norm: str, today: date) -> Optional[date]:
+    """Parse explicit and relative dates from already-normalized text."""
+    match = _DATE_ISO.search(norm)
+    if match:
+        return _safe_ymd(int(match[1]), int(match[2]), int(match[3]))
+
+    match = _DATE_NUM.search(norm)
+    if match:  # day-first; swapped automatically when only month-first fits
+        first, second, year = int(match[1]), int(match[2]), int(match[3])
+        if second > 12 >= first:
+            first, second = second, first
+        return _safe_ymd(year, second, first)
+
+    match = _DATE_MD.search(norm)
+    if match:
+        return _month_day(MONTHS[match[1]], int(match[2]), match[3], today)
+
+    match = _DATE_DM.search(norm)
+    if match:
+        return _month_day(MONTHS[match[2]], int(match[1]), match[3], today)
+
+    match = _IN_N.search(norm)
+    if match:
+        unit_days = {"day": 1, "week": 7, "month": 30}[match[2]]
+        return today + timedelta(days=int(match[1]) * unit_days)
+
+    for pattern, offset in _RELATIVE:
+        if pattern.search(norm):
+            return today + timedelta(days=offset)
+
+    if _END_OF_WEEK.search(norm):
+        return today + timedelta(days=(4 - today.weekday()) % 7)
+    if _END_OF_MONTH.search(norm):
+        return _end_of_month(today)
+
+    match = _WEEKDAY.search(norm)
+    if match:
+        delta = (WEEKDAYS[match[2]] - today.weekday()) % 7
+        if match[1] == "next" and delta == 0:
+            delta = 7
+        return today + timedelta(days=delta)
+    return None
+
+
+def parse_time(norm: str) -> Optional[time]:
+    match = _TIME_24.search(norm)
+    if match:
+        hour, minute = int(match[1]), int(match[2])
+        meridiem = (match[3] or "").lower()
+        if meridiem and 1 <= hour <= 12:
+            hour = hour % 12 + (12 if meridiem == "pm" else 0)
+        return time(hour, minute)
+    match = _TIME_12.search(norm)
+    if match:
+        return time(int(match[1]) % 12 + (12 if match[2] == "pm" else 0), 0)
+    if _NOON.search(norm):
+        return time(12, 0)
+    return None
+
+
+def _to_minutes(value: str, unit: Optional[str]) -> int:
+    minutes = float(value) * (60 if unit and unit.startswith("h") else 1)
+    return int(min(720, max(5, round(minutes))))
+
+
+def parse_duration(norm: str) -> Optional[int]:
+    for pattern in (_DURATION_FOR, _DURATION_ADJ):
+        match = pattern.search(norm)
+        if match:
+            return _to_minutes(match[1], match[2])
+    return None
+
+
+def parse_minutes(raw: str) -> Optional[int]:
+    """Parse a bare duration such as '45', '90m' or '1.5h'."""
+    match = _MINUTES_ONLY.fullmatch(normalize_text(raw))
+    return _to_minutes(match[1], match[2]) if match else None
+
+
+def parse_when(text: str, today: Optional[date] = None) -> When:
+    norm = normalize_text(text)
+    today = today or date.today()
+    return When(parse_date(norm, today), parse_time(norm), parse_duration(norm))
+
+
+def safe_date(value: object) -> Optional[date]:
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def safe_time(value: object) -> Optional[time]:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value, "%H:%M").time()
+    except ValueError:
+        return None
+
+
+def describe_due(due: date, today: date) -> str:
+    delta = (due - today).days
+    if delta == 0:
+        return "today"
+    if delta == 1:
+        return "tomorrow"
+    if delta == -1:
+        return "1 day overdue"
+    if delta < 0:
+        return f"{-delta} days overdue"
+    return f"in {delta} days"
+
+
+# ============================================================================
+# 4. PROGRAMMING DIAGNOSTICS
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class ErrorRule:
+    family: str      # one rule per family wins: specific rules come first
+    language: str
+    regex: re.Pattern[str]
+    title: str
+    cause: str
+    steps: tuple[str, ...]
+
+
+def _rule(family: str, language: str, pattern: str, title: str, cause: str,
+          *steps: str) -> ErrorRule:
+    return ErrorRule(family, language, re.compile(pattern, re.IGNORECASE),
+                     title, cause, tuple(steps))
+
+
+ERROR_RULES: tuple[ErrorRule, ...] = (
+    # ---------------- JavaScript / Node.js ----------------
+    _rule("TypeError", "JavaScript",
+          r"Cannot read propert(?:y|ies).*?(?P<val>undefined|null)",
+          "Reading a property of {val}",
+          "The code reads a property of a value that is {val} at runtime, "
+          "usually because data has not loaded yet or a lookup found nothing.",
+          "Log the object on the line just before the failing one.",
+          "Make sure it is assigned before use (check unfinished async calls).",
+          "Guard it with optional chaining (obj?.prop) or an explicit check "
+          "where a missing value is legitimate."),
+    _rule("TypeError", "JavaScript", r"(?P<name>[\w$.\[\]]+) is not a function",
+          "'{name}' is not a function",
+          "'{name}' exists but is not callable (wrong type, typo, or import "
+          "mismatch).",
+          "Log typeof {name} to see what it really is.",
+          "Check spelling and whether the import is default vs named.",
+          "Confirm the value is not undefined because of load order."),
+    _rule("ReferenceError", "JavaScript",
+          r"ReferenceError:\s*(?P<name>[\w$.]+) is not defined",
+          "'{name}' is not defined",
+          "The identifier '{name}' is used without being declared in scope.",
+          "Check for typos and letter case.",
+          "Declare it with const/let or import it where it is used.",
+          "Check that the script defining it loads first."),
+    _rule("SyntaxError", "JavaScript",
+          r"SyntaxError: Unexpected (?:token|identifier|end of input)(?!.*JSON)",
+          "JavaScript syntax error",
+          "The parser met a token it did not expect, often caused by an "
+          "unclosed bracket or quote earlier in the file.",
+          "Look at the reported line and the lines above it.",
+          "Check balanced (), {{}}, [] and matching quotes.",
+          "Run a linter (npx eslint file.js) to locate the exact spot."),
+    _rule("ModuleError", "JavaScript", r"Cannot find module '(?P<module>[^']+)'",
+          "Module '{module}' not found",
+          "Node cannot resolve '{module}' (not installed or wrong path).",
+          "For a package run: npm install {module}",
+          "For a local file, check the relative path and file extension.",
+          "Delete node_modules and run npm install if the problem persists."),
+
+    # ---------------- Python: syntax ----------------
+    _rule("IndentationError", "Python", r"(?:Indentation|Tab)Error",
+          "Indentation problem",
+          "Python blocks are defined by indentation and it is inconsistent.",
+          "Use 4 spaces per level and never mix tabs with spaces.",
+          "Check that every block after ':' is indented consistently.",
+          "Enable 'show whitespace' in your editor to spot stray tabs."),
+    _rule("SyntaxError", "Python", r"SyntaxError(?!.*JSON)",
+          "Python syntax error",
+          "Python could not parse the code.",
+          "Check the reported line AND the line before it (an unclosed "
+          "bracket or quote earlier causes errors later).",
+          "Look for missing colons after if/for/while/def/class.",
+          "Check quotes and brackets are balanced.",
+          "Run: python -m py_compile yourfile.py"),
+
+    # ---------------- Python: names, attributes, types ----------------
+    _rule("NameError", "Python", r"name '(?P<name>\w+)' is not defined",
+          "Name '{name}' is not defined",
+          "'{name}' is used before being defined, or it is misspelled.",
+          "Check spelling and letter case of '{name}'.",
+          "Define or import '{name}' before the line that uses it.",
+          "If it is in a function, check variable scope."),
+    _rule("UnboundLocalError", "Python",
+          r"local variable '(?P<name>\w+)' referenced before assignment",
+          "Local variable '{name}' used before assignment",
+          "'{name}' is assigned somewhere in this function, so Python treats "
+          "it as local, but it is read before that assignment runs.",
+          "Assign '{name}' before reading it (initialise it at the top).",
+          "If you meant the outer variable, declare it with global/nonlocal "
+          "or pass it as a parameter."),
+    _rule("AttributeError", "Python",
+          r"'NoneType' object has no attribute '(?P<attr>\w+)'",
+          "Attribute '{attr}' accessed on None",
+          "A value is None where an object was expected.",
+          "Find which call produced None: a function with no return, "
+          "re.match without a match, dict.get with a missing key.",
+          "Add 'if value is None:' handling before using .{attr}.",
+          "Print the value just before the failing line."),
+    _rule("AttributeError", "Python",
+          r"module '(?P<mod>[\w.]+)' has no attribute '(?P<attr>\w+)'",
+          "Module '{mod}' has no attribute '{attr}'",
+          "Either '{attr}' is misspelled/not in your installed version, or a "
+          "local file named {mod}.py is shadowing the real module.",
+          "Check for a file or folder named '{mod}' in your project.",
+          "Check the spelling and the library version you installed.",
+          "Run dir({mod}) to list what is really available."),
+    _rule("AttributeError", "Python",
+          r"'(?P<type>[\w.]+)' object has no attribute '(?P<attr>\w+)'",
+          "'{type}' has no attribute '{attr}'",
+          "The object is a {type}, which does not define '{attr}'.",
+          "Print type(obj) and dir(obj) to see what is available.",
+          "Check spelling and the object you are really holding.",
+          "Confirm you are using the right library version."),
+    _rule("TypeError", "Python",
+          r"unsupported operand type\(s\) for (?P<op>[^:]+): "
+          r"'(?P<a>[\w.]+)' and '(?P<b>[\w.]+)'",
+          "Cannot apply '{op}' to {a} and {b}",
+          "The operator '{op}' is not defined between {a} and {b}.",
+          "Convert explicitly: int(), float() or str().",
+          "Print the types of both operands.",
+          "If one is NoneType, a function probably forgot to return."),
+    _rule("TypeError", "Python",
+          r"can only concatenate (?P<a>\w+) \(not \"(?P<b>\w+)\"\) to (?P<c>\w+)",
+          "Cannot concatenate {a} with {b}",
+          "'+' joins values of the same kind only.",
+          "Use an f-string: f\"text {{value}}\".",
+          "Or convert first, for example str(value)."),
+    _rule("TypeError", "Python",
+          r"(?P<fn>[\w.<>]+)\(\) takes (?P<exp>\w+) positional arguments? "
+          r"but (?P<got>\w+) (?:was|were) given",
+          "Wrong number of arguments to {fn}()",
+          "{fn}() expects {exp} positional argument(s) but received {got}.",
+          "Compare the call with the function signature.",
+          "For methods, 'self' counts: a missing self or extra argument "
+          "causes this.",
+          "Use @staticmethod or @classmethod where appropriate."),
+    _rule("TypeError", "Python",
+          r"(?P<fn>[\w.<>]+)\(\) missing (?P<n>\d+) required "
+          r"(?:positional|keyword-only) arguments?",
+          "Missing arguments in call to {fn}()",
+          "The call to {fn}() omits {n} required argument(s).",
+          "Check the function signature and pass every required parameter.",
+          "Give parameters default values if they are optional."),
+    _rule("TypeError", "Python",
+          r"'(?P<type>[\w.]+)' object is not (?P<what>callable|subscriptable|iterable)",
+          "A {type} is not {what}",
+          "The code treats a {type} value as something {what}.",
+          "Print type(x) for the variable on the failing line.",
+          "If {type} is NoneType, a function returned nothing.",
+          "If 'not callable', check you did not overwrite a function name "
+          "with a variable (for example list = [])."),
+    _rule("TypeError", "any", r"TypeError",
+          "Type mismatch",
+          "An operation or call received a value of the wrong type.",
+          "Read the full message: it names the types involved.",
+          "Print the type of every variable on the failing line.",
+          "Convert or validate inputs at the boundary of the function."),
+
+    # ---------------- Python: containers, values, math ----------------
+    _rule("IndexError", "Python", r"IndexError",
+          "Index out of range",
+          "The code uses an index beyond the end of the list or string.",
+          "Check len(sequence) before indexing.",
+          "Remember valid indexes are 0 .. len-1.",
+          "Prefer iterating directly (for item in items) over indexes."),
+    _rule("KeyError", "Python", r"KeyError: (?P<key>.+)",
+          "Missing dictionary key {key}",
+          "The dictionary has no key {key}.",
+          "Check the key spelling, case and type (1 vs '1').",
+          "Use dict.get({key}) or 'in' to test before reading.",
+          "Print dict.keys() to see what is present."),
+    _rule("ValueError", "Python",
+          r"invalid literal for int\(\) with base \d+: (?P<val>.+)",
+          "Cannot convert {val} to int",
+          "The text {val} is not a valid whole number.",
+          "Strip whitespace first: value.strip().",
+          "Validate with value.isdigit() or wrap int() in try/except.",
+          "Use float() first if the value can contain a decimal point."),
+    _rule("ValueError", "Python", r"(?:too many|not enough) values to unpack",
+          "Unpacking size mismatch",
+          "The number of variables on the left differs from the number of "
+          "items on the right.",
+          "Print len() of the iterable being unpacked.",
+          "Use starred unpacking (a, *rest = items) if length varies."),
+    _rule("ValueError", "any", r"ValueError",
+          "Invalid value",
+          "The type is right but the value is not acceptable.",
+          "Read the message: it usually states what was expected.",
+          "Validate user or file input before using it."),
+    _rule("ZeroDivisionError", "Python", r"ZeroDivisionError|division by zero",
+          "Division by zero",
+          "A divisor evaluated to 0.",
+          "Check the denominator before dividing.",
+          "Decide what the result should be when it is 0 (skip, default, error)."),
+
+    # ---------------- Imports, files, permissions ----------------
+    _rule("ImportError", "Python", r"No module named '?(?P<module>[\w.\-]+)'?",
+          "Module '{module}' not found",
+          "'{module}' is not installed in the Python environment running the "
+          "code, or the name is wrong.",
+          "Install it: python -m pip install {module} (the PyPI name can "
+          "differ from the import name).",
+          "Make sure you use the same interpreter: python -m pip, not a "
+          "different pip.",
+          "Activate your virtual environment first."),
+    _rule("ImportError", "Python",
+          r"cannot import name '(?P<name>\w+)' from '?(?P<module>[\w.]+)'?",
+          "Cannot import '{name}' from {module}",
+          "'{name}' does not exist in {module}: wrong name, older version, "
+          "or a circular import.",
+          "Check the spelling and the installed version of {module}.",
+          "Look for two files importing each other (circular import).",
+          "Check no local file shadows the module name."),
+    _rule("FileNotFoundError", "Python",
+          r"No such file or directory: '(?P<path>[^']+)'",
+          "File not found: {path}",
+          "Nothing exists at '{path}' relative to the current working "
+          "directory.",
+          "Print os.getcwd() to see where the program is running.",
+          "Use an absolute path or build one from Path(__file__).parent.",
+          "Check spelling, extension and letter case."),
+    _rule("FileNotFoundError", "any", r"FileNotFoundError|ENOENT",
+          "File or directory not found",
+          "The path does not exist from where the program runs.",
+          "Check the path, spelling and working directory."),
+    _rule("PermissionError", "any", r"PermissionError|EACCES|Permission denied",
+          "Permission denied",
+          "The account running the program may not read/write this resource.",
+          "Check the file or folder permissions and owner.",
+          "Make sure the file is not open in another program.",
+          "Avoid sudo as a first resort; fix ownership or choose another path."),
+
+    # ---------------- Runtime limits and data formats ----------------
+    _rule("Recursion", "any",
+          r"RecursionError|Maximum call stack size exceeded|StackOverflowError",
+          "Infinite or too deep recursion",
+          "A function keeps calling itself without reaching its stopping "
+          "condition.",
+          "Check the base case and that each call moves toward it.",
+          "Print the arguments of the first few calls.",
+          "Convert deep recursion to a loop with an explicit stack."),
+    _rule("Unicode", "Python", r"Unicode(?:Decode|Encode)Error",
+          "Text encoding problem",
+          "Bytes were decoded or encoded with the wrong character set.",
+          "Open files with encoding='utf-8' explicitly.",
+          "If the data is from Windows, try encoding='utf-8-sig' or 'cp1252'."),
+    _rule("JSON", "any",
+          r"JSONDecodeError|Unexpected token.*in JSON|Unexpected end of JSON input",
+          "Invalid JSON",
+          "The text being parsed is not valid JSON (often an HTML error page "
+          "or an empty response).",
+          "Print the raw text before parsing it.",
+          "Check for trailing commas, single quotes or an empty string.",
+          "Verify the HTTP status code before parsing a response."),
+    _rule("Memory", "any",
+          r"MemoryError|heap out of memory|OutOfMemoryError",
+          "Out of memory",
+          "The program tried to hold more data than is available.",
+          "Process data in chunks or streams instead of loading it all.",
+          "Look for unbounded lists, caches or accidental copies.",
+          "Raise limits only after fixing the growth (Node: --max-old-space-size)."),
+
+    # ---------------- Network ----------------
+    _rule("Port", "any", r"EADDRINUSE|Address already in use",
+          "Port already in use",
+          "Another process is already listening on this port.",
+          "Find it: lsof -i :PORT (macOS/Linux) or netstat -ano (Windows).",
+          "Stop that process or start your app on a different port."),
+    _rule("Connection", "any",
+          r"ConnectionRefusedError|ECONNREFUSED|Connection refused",
+          "Connection refused",
+          "Nothing accepted the connection at that host and port.",
+          "Check the service is running and listening on that port.",
+          "Verify host, port and protocol (http vs https).",
+          "Check firewall or Docker network settings."),
+    _rule("Timeout", "any", r"TimeoutError|ETIMEDOUT|timed out",
+          "Operation timed out",
+          "The other side did not answer in time.",
+          "Check network access and that the address is correct.",
+          "Increase the timeout only after confirming the service is healthy.",
+          "Add retries with backoff for transient failures."),
+
+    # ---------------- Java ----------------
+    _rule("Java", "Java", r"NullPointerException",
+          "NullPointerException",
+          "A null reference was dereferenced.",
+          "Read the first line of the stack trace that is in your code.",
+          "Check which variable on that line can be null.",
+          "Initialise it, or guard it with a null check / Optional."),
+    _rule("Java", "Java", r"IndexOutOfBoundsException",
+          "Index out of bounds",
+          "An index is outside the array or list size.",
+          "Compare the index with array.length or list.size().",
+          "Check loop bounds (use < size, not <= size)."),
+    _rule("Java", "Java", r"ClassNotFoundException|NoClassDefFoundError",
+          "Class not found",
+          "A required class is missing from the classpath at runtime.",
+          "Check dependencies in pom.xml / build.gradle.",
+          "Rebuild the project and verify the classpath."),
+    _rule("Java", "Java", r"ClassCastException",
+          "Invalid cast",
+          "An object was cast to a type it is not an instance of.",
+          "Use instanceof before casting.",
+          "Check generics and what the collection actually contains."),
+
+    # ---------------- Shell, native, database ----------------
+    _rule("Native", "any", r"Segmentation fault|SIGSEGV|segfault",
+          "Segmentation fault",
+          "A native program or extension accessed invalid memory.",
+          "Reproduce with a debugger (gdb) or sanitizers (-fsanitize=address).",
+          "Check pointer use, buffer sizes and native library versions."),
+    _rule("Shell", "shell", r"command not found|is not recognized as an internal",
+          "Command not found",
+          "The command is not installed or not on PATH.",
+          "Install the tool, then restart the terminal.",
+          "Check the PATH variable and the spelling of the command."),
+    _rule("Database", "SQL",
+          r"no such table|relation \"[^\"]+\" does not exist|doesn't exist",
+          "Table or relation missing",
+          "The query references a table that is not in this database.",
+          "Confirm you are connected to the intended database.",
+          "Run migrations or create the table.",
+          "Check schema names and letter case."),
+    _rule("Database", "SQL",
+          r"syntax error at or near|You have an error in your SQL syntax",
+          "SQL syntax error",
+          "The database could not parse the statement.",
+          "Check the text right after the position the error points to.",
+          "Look for missing commas, quotes or reserved words used as names.",
+          "Test the statement alone in a SQL console."),
+    _rule("Assertion", "any", r"AssertionError",
+          "Assertion failed",
+          "A condition the code assumed to be true was false.",
+          "Read the assertion message and the values compared.",
+          "Decide whether the code or the assumption is wrong."),
+)
+
+_PY_FRAME = re.compile(
+    r'File "(?P<file>[^"]+)", line (?P<line>\d+)(?:, in (?P<func>\S+))?')
+_JS_FRAME = re.compile(
+    r"at\s+(?:(?P<func>[^\s(]+)\s+\()?(?P<file>(?:[A-Za-z]:)?[^\s():]+)"
+    r":(?P<line>\d+):\d+\)?")
+_JAVA_FRAME = re.compile(
+    r"at\s+(?P<func>[\w.$<>]+)\((?P<file>[\w.]+):(?P<line>\d+)\)")
+
+
+@dataclass
+class Recommendation:
+    title: str
+    steps: list[str]
+    summary: str = ""
+    tag: str = ""
+    location: str = ""
+
+
+def extract_location(text: str) -> str:
+    """Best guess of where to look: last Python frame, first JS/Java frame."""
+    py_frames = list(_PY_FRAME.finditer(text))
+    if py_frames:
+        frame = py_frames[-1]
+        func = f" (in {frame['func']})" if frame["func"] else ""
+        return f"{frame['file']}:{frame['line']}{func}"
+    for pattern in (_JS_FRAME, _JAVA_FRAME):
+        for frame in pattern.finditer(text):
+            if "node_modules" in frame["file"] or frame["file"].startswith("node:"):
+                continue
+            func = f" (in {frame['func']})" if frame["func"] else ""
+            return f"{frame['file']}:{frame['line']}{func}"
+    return ""
+
+
+class _Context(dict):
+    def __missing__(self, key: str) -> str:
+        return ""
+
+
+def diagnose(text: str) -> list[Recommendation]:
+    """Match known error signatures; at most one result per error family."""
+    seen: set[str] = set()
+    results: list[Recommendation] = []
+    location = extract_location(text)
+    for rule in ERROR_RULES:
+        if rule.family in seen:
+            continue
+        match = rule.regex.search(text)
+        if not match:
+            continue
+        seen.add(rule.family)
+        ctx = _Context(
+            {k: v.strip() for k, v in match.groupdict().items() if v}
+        )
+        results.append(Recommendation(
+            title=rule.title.format_map(ctx),
+            summary=rule.cause.format_map(ctx),
+            steps=[step.format_map(ctx) for step in rule.steps],
+            tag=rule.language if rule.language != "any" else "",
+            location=location,
+        ))
+    return results
+
+
+PROGRAMMING_FALLBACK = Recommendation(
+    title="Unrecognized programming issue",
+    summary="No known error signature found. These details make a "
+            "diagnosis precise.",
+    steps=[
+        "Paste the COMPLETE error message or traceback (not a summary).",
+        "State the language and version, and your operating system.",
+        "Reduce the problem to the smallest code that still fails.",
+        "Write down expected behaviour versus actual behaviour.",
+        "List what changed since it last worked (git diff / git bisect).",
+    ],
+)
+
+
+# ============================================================================
+# 5. ADMINISTRATIVE PLAYBOOKS
+# ============================================================================
+
+_SUBTYPE_PLAYBOOKS = (
+    (compile_terms(("invoice", "bill", "pay", "payment", "payroll", "salary",
+                    "refund", "rent", "loan", "tax", "fee", "debt")),
+     Recommendation(
+         "Handle a payment or financial obligation",
+         ["Verify the amount, due date and payee details.",
+          "Pay through an official channel and keep the receipt.",
+          "Record it in your budget or ledger.",
+          "Set a reminder for the next cycle to avoid late fees."])),
+    (compile_terms(("paperwork", "document", "form", "application", "apply",
+                    "certificate", "signature", "sign", "contract",
+                    "registration", "register")),
+     Recommendation(
+         "Prepare and submit paperwork",
+         ["List every required document from the official checklist.",
+          "Fill in the data and check it against the source documents.",
+          "Sign, scan or attach everything required.",
+          "Submit and keep proof (reference number or stamped copy).",
+          "Note the processing time and a follow-up date."])),
+    (compile_terms(("permit", "license", "licence", "visa", "passport",
+                    "renewal", "renew", "insurance")),
+     Recommendation(
+         "Permit, license or renewal",
+         ["Check the expiry date and the renewal window.",
+          "Collect the requirements and fees from the official source.",
+          "Book an appointment if one is needed.",
+          "Submit early; processing often takes longer than stated.",
+          "Keep digital and paper copies of the result."])),
+    (compile_terms(("email", "mail", "letter", "reply", "follow up",
+                    "follow-up", "message")),
+     Recommendation(
+         "Handle correspondence",
+         ["Write the goal of the message in one sentence.",
+          "Use a clear subject line.",
+          "State the request and the date you need an answer by.",
+          "Send it and log the date.",
+          "Set a follow-up reminder if there is no reply in 2-3 working days."])),
+    (compile_terms(("appointment", "meeting", "interview", "visit", "booking",
+                    "reservation", "session", "consultation", "call",
+                    "conference")),
+     Recommendation(
+         "Organize an appointment",
+         ["Confirm date, time, place and participants.",
+          "Check the agenda for conflicts (menu option 3).",
+          "Prepare materials or an agenda in advance.",
+          "Add a reminder plus a travel or preparation buffer.",
+          "Confirm attendance the day before if possible."])),
+)
+
+_GENERIC_ADMIN = Recommendation(
+    "Administrative task",
+    ["Define the exact outcome and who is responsible.",
+     "List the inputs or approvals you still need.",
+     "Set a due date and the next concrete action.",
+     "Record progress so nothing is lost."],
+)
+
+_CATEGORY_PLAYBOOKS = {
+    "DEADLINE": Recommendation(
+        "Deadline management",
+        ["Fix the exact deadline (date and time).",
+         "Split the work into small tasks with estimates.",
+         "Start with the tasks other work depends on.",
+         "Reserve a final review slot before the deadline."]),
+    "BLOCKER": Recommendation(
+        "Unblock the work",
+        ["State precisely what is blocked and since when.",
+         "Identify who or what can remove the block.",
+         "Ask them now, with the exact information they need.",
+         "Find a workaround so other work can continue meanwhile.",
+         "Set a time limit, then escalate."]),
+    "LEARNING": Recommendation(
+        "Learning plan",
+        ["Define a concrete learning goal.",
+         "Pick one primary resource instead of many.",
+         "Study in focused 25-minute blocks, then practise immediately.",
+         "Build a small project to confirm understanding."]),
+    "DECISION": Recommendation(
+        "Decision support",
+        ["List the realistic options (2-4).",
+         "Write the 3 criteria that matter most.",
+         "Score each option against the criteria.",
+         "Set a decision deadline and a way to review the result."]),
+    "HEALTH": Recommendation(
+        "Wellbeing check",
+        ["Reduce load today: postpone what is not urgent.",
+         "Rest, hydrate and take real breaks.",
+         "If symptoms persist or worsen, consult a health professional."]),
+}
+
+_GENERIC_ISSUE = Recommendation(
+    "General issue",
+    ["Describe the problem in one clear sentence.",
+     "Define the result you want.",
+     "Break the problem into steps.",
+     "Pick the first action you can do in 15 minutes."],
+)
+
+
+def generate_recommendations(text: str, categories: list[str]) -> list[Recommendation]:
+    recs: list[Recommendation] = []
+
+    if "PROGRAMMING" in categories:
+        recs.extend(diagnose(text) or [PROGRAMMING_FALLBACK])
+
+    if {"ADMIN", "APPOINTMENT", "FINANCE"} & set(categories):
+        norm = normalize_text(text)
+        matched = [rec for rx, rec in _SUBTYPE_PLAYBOOKS if rx.search(norm)]
+        recs.extend(matched[:3] or [_GENERIC_ADMIN])
+
+    for category in ("BLOCKER", "DEADLINE", "DECISION", "LEARNING", "HEALTH"):
+        if category in categories:
+            recs.append(_CATEGORY_PLAYBOOKS[category])
+
+    return recs or [_GENERIC_ISSUE]
+
+
+# ============================================================================
+# 6. TASK MODEL, CLASSIFICATION AND STORAGE
+# ============================================================================
+
+
+def classify(text: str) -> list[str]:
+    """Return all matching categories, strongest first."""
+    norm = normalize_text(text)
+    found = [c for c, rx in CATEGORY_PATTERNS.items() if rx.search(norm)]
+    if "PROGRAMMING" not in found and diagnose(text):
+        found.append("PROGRAMMING")
+    found.sort(key=lambda c: BASE_SCORES.get(c, 30), reverse=True)
+    return found or ["OTHER"]
+
+
+@dataclass
+class Task:
+    id: str
+    text: str
+    categories: list[str]
+    user_priority: str = "normal"
+    due_date: Optional[str] = None
+    start_time: Optional[str] = None
+    duration_min: Optional[int] = None
+    status: str = STATUS_PENDING
+    created_at: str = field(
+        default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    completed_at: Optional[str] = None
+
+    @property
+    def due(self) -> Optional[date]:
+        return safe_date(self.due_date)
+
+    @property
+    def start(self) -> Optional[time]:
+        return safe_time(self.start_time)
+
+    @property
+    def pending(self) -> bool:
+        return self.status != STATUS_COMPLETED
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "Task":
+        """Build a task from stored data (also accepts v2 field names)."""
+        text = str(raw["text"]).strip()
+        if not text:
+            raise ValueError("empty task text")
+        priority = str(raw.get("user_priority")
+                       or raw.get("custom_priority") or "normal").lower()
+        if priority not in USER_PRIORITY_BONUS:
+            priority = "normal"
+        due = raw.get("due_date")
+        start = raw.get("start_time") or raw.get("time")
+        duration = raw.get("duration_min")
+        return cls(
+            id=str(raw.get("id") or uuid.uuid4().hex[:8]),
+            text=text,
+            categories=[str(c) for c in raw.get("categories") or []] or classify(text),
+            user_priority=priority,
+            due_date=due if safe_date(due) else None,
+            start_time=start if safe_time(start) else None,
+            duration_min=int(duration) if isinstance(duration, (int, float))
+            and duration > 0 else None,
+            status=STATUS_COMPLETED if raw.get("status") == STATUS_COMPLETED
+            else STATUS_PENDING,
+            created_at=str(raw.get("created_at") or datetime.now().isoformat(
+                timespec="seconds")),
+            completed_at=raw.get("completed_at"),
+        )
+
+
+def effective_duration(task: Task) -> int:
+    if task.duration_min:
+        return task.duration_min
+    for category in task.categories:
+        if category in CATEGORY_DURATION_MIN:
+            return CATEGORY_DURATION_MIN[category]
+    return FALLBACK_DURATION_MIN
+
+
+def warn(message: str) -> None:
+    print(f"Warning: {message}", file=sys.stderr)
+
+
+class TaskStore:
+    """JSON persistence with atomic writes and corrupt-file quarantine."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.tasks: list[Task] = []
+        self.load()
+
+    def load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, list):
+                raise ValueError("top-level JSON value must be a list")
+        except (OSError, ValueError) as exc:
+            self._quarantine(exc)
+            return
+        skipped = 0
+        for item in raw:
+            try:
+                self.tasks.append(Task.from_dict(item))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                skipped += 1
+        if skipped:
+            warn(f"{skipped} invalid record(s) were skipped while loading.")
+
+    def _quarantine(self, exc: Exception) -> None:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = self.path.with_name(
+            f"{self.path.stem}.corrupt-{stamp}{self.path.suffix}")
+        try:
+            self.path.rename(backup)
+            warn(f"Data file unreadable ({exc}). Moved to {backup.name}; "
+                 "starting with an empty list.")
+        except OSError:
+            warn(f"Data file unreadable ({exc}) and could not be backed up.")
+
+    def save(self) -> bool:
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        try:
+            payload = json.dumps([t.to_dict() for t in self.tasks],
+                                 ensure_ascii=False, indent=2)
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, self.path)
+            return True
+        except OSError as exc:
+            warn(f"Could not save data: {exc}")
+            return False
+
+    def new_id(self) -> str:
+        existing = {t.id for t in self.tasks}
+        while True:
+            candidate = uuid.uuid4().hex[:8]
+            if candidate not in existing:
+                return candidate
+
+    def find(self, key: str) -> Optional[Task]:
+        key = key.strip().lower()
+        if not key:
+            return None
+        for task in self.tasks:
+            if task.id.lower() == key:
+                return task
+        matches = [t for t in self.tasks if t.id.lower().startswith(key)]
+        return matches[0] if len(matches) == 1 else None
+
+
+def create_task(store: TaskStore, text: str, user_priority: str,
+                when: When) -> Task:
+    return Task(
+        id=store.new_id(),
+        text=text.strip(),
+        categories=classify(text),
+        user_priority=user_priority,
+        due_date=when.day.isoformat() if when.day else None,
+        start_time=when.at.strftime("%H:%M") if when.at else None,
+        duration_min=when.minutes,
+    )
+
+
+# ============================================================================
+# 7. PRIORITY ENGINE
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class Score:
+    value: int
+    label: str
+    reasons: tuple[str, ...]
+
+
+def priority_label(score: int) -> str:
+    if score >= 85:
+        return "CRITICAL"
+    if score >= 70:
+        return "HIGH"
+    if score >= 45:
+        return "MEDIUM"
+    return "LOW"
+
+
+def _due_bonus(days_left: int) -> tuple[float, str]:
+    if days_left < 0:
+        return 25 + min(5, -days_left), f"Overdue by {-days_left} day(s)"
+    if days_left == 0:
+        return 25, "Due today"
+    if days_left == 1:
+        return 20, "Due tomorrow"
+    if days_left <= 3:
+        return 12, f"Due in {days_left} days"
+    if days_left <= 7:
+        return 6, "Due within a week"
+    if days_left <= 14:
+        return 2, "Due within two weeks"
+    return 0, ""
+
+
+def score_task(task: Task, mode: str = "balanced",
+               today: Optional[date] = None) -> Score:
+    today = today or date.today()
+    weights = PRIORITY_MODES.get(mode, PRIORITY_MODES["balanced"])
+    categories = sorted(task.categories or ["OTHER"],
+                        key=lambda c: BASE_SCORES.get(c, 30), reverse=True)
+    main = categories[0]
+    score = float(BASE_SCORES.get(main, 30))
+    reasons = [f"Main category {main}: base {BASE_SCORES.get(main, 30)}"]
+
+    extra = min(12.0, sum(max(0, BASE_SCORES.get(c, 30) - 30) * 0.2
+                          for c in categories[1:]))
+    if round(extra) >= 1:
+        score += extra
+        reasons.append(f"+{round(extra)} other categories: "
+                       f"{', '.join(categories[1:])}")
+
+    norm = normalize_text(task.text)
+    for rx, bonus, key, label in (
+        (URGENCY_RX, URGENCY_BONUS, "urgency", "urgency wording"),
+        (IMPACT_RX, IMPACT_BONUS, "impact", "high-impact wording"),
+        (SPEED_RX, SPEED_BONUS, "speed", "quick-win wording"),
+    ):
+        if rx.search(norm):
+            value = bonus * weights[key]
+            score += value
+            reasons.append(f"+{round(value)} {label} ({mode} mode)")
+
+    if task.duration_min and task.duration_min <= 15:
+        value = 5 * weights["speed"]
+        score += value
+        reasons.append(f"+{round(value)} short task ({task.duration_min} min)")
+
+    if task.due:
+        base, why = _due_bonus((task.due - today).days)
+        if base:
+            value = min(45.0, base * weights["urgency"])
+            score += value
+            reasons.append(f"+{round(value)} {why.lower()}")
+
+    adjust = USER_PRIORITY_BONUS.get(task.user_priority, 0)
+    if adjust:
+        score += adjust
+        reasons.append(f"{adjust:+d} your priority: {task.user_priority}")
+
+    final = max(0, min(100, round(score)))
+    return Score(final, priority_label(final), tuple(reasons))
+
+
+def rank_tasks(tasks: list[Task], mode: str = "balanced",
+               today: Optional[date] = None) -> list[tuple[Task, Score]]:
+    scored = [(t, score_task(t, mode, today)) for t in tasks if t.pending]
+    scored.sort(key=lambda pair: (
+        -pair[1].value,
+        pair[0].due_date or "9999-12-31",
+        pair[0].start_time or "23:59",
+        pair[0].created_at,
+    ))
+    return scored
+
+
+# ============================================================================
+# 8. SCHEDULER
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class Slot:
+    task: Task
+    start: datetime
+    end: datetime
+
+
+@dataclass(frozen=True)
+class Conflict:
+    kind: str  # "OVERLAP" or "TIGHT"
+    first: Slot
+    second: Slot
+
+    def describe(self) -> str:
+        a, b = self.first, self.second
+        span = lambda s: f"{s.start:%H:%M}-{s.end:%H:%M}"  # noqa: E731
+        if self.kind == "OVERLAP":
+            return (f"OVERLAP on {a.start:%Y-%m-%d}: '{truncate(a.task.text, 30)}' "
+                    f"({span(a)}) and '{truncate(b.task.text, 30)}' ({span(b)})")
+        gap = int((b.start - a.end).total_seconds() // 60)
+        return (f"TIGHT GAP ({gap} min) on {a.start:%Y-%m-%d}: "
+                f"'{truncate(a.task.text, 30)}' ({span(a)}) then "
+                f"'{truncate(b.task.text, 30)}' ({span(b)})")
+
+
+def scheduled_slots(tasks: list[Task]) -> list[Slot]:
+    slots = []
+    for task in tasks:
+        if task.pending and task.due and task.start:
+            start = datetime.combine(task.due, task.start)
+            slots.append(Slot(task, start,
+                              start + timedelta(minutes=effective_duration(task))))
+    slots.sort(key=lambda s: (s.start, s.end))
+    return slots
+
+
+def find_conflicts(tasks: list[Task], min_gap: timedelta = MIN_GAP) -> list[Conflict]:
+    slots = scheduled_slots(tasks)
+    conflicts = []
+    for i, first in enumerate(slots):
+        for second in slots[i + 1:]:
+            if second.start >= first.end + min_gap:
+                break  # slots are sorted: nothing later can conflict
+            kind = "OVERLAP" if second.start < first.end else "TIGHT"
+            conflicts.append(Conflict(kind, first, second))
+    return conflicts
+
+
+def find_free_slots(tasks: list[Task], day: date, minutes: int,
+                    work_start: time = WORKDAY_START,
+                    work_end: time = WORKDAY_END) -> list[tuple[datetime, datetime]]:
+    window_start = datetime.combine(day, work_start)
+    window_end = datetime.combine(day, work_end)
+    need = timedelta(minutes=minutes)
+    busy = sorted(
+        (max(s.start, window_start), min(s.end, window_end))
+        for s in scheduled_slots(tasks)
+        if s.start < window_end and s.end > window_start
+    )
+    free, cursor = [], window_start
+    for begin, end in busy:
+        if begin - cursor >= need:
+            free.append((cursor, begin))
+        cursor = max(cursor, end)
+    if window_end - cursor >= need:
+        free.append((cursor, window_end))
+    return free
+
+
+# ============================================================================
+# 9. TERMINAL USER INTERFACE
+# ============================================================================
+
+
+class UserExit(Exception):
+    """Raised when input ends (EOF) so the program can exit cleanly."""
+
+
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        raise UserExit from None
+
+
+def read_block(prompt: str) -> str:
+    """Read multi-line input; finish with an empty line or the word END."""
+    print(prompt)
+    lines: list[str] = []
+    while True:
+        try:
+            line = input()
+        except EOFError:
+            break
+        if line.strip().upper() == "END":
+            break
+        if not line.strip():
+            if lines:
+                break
+            continue
+        lines.append(line.rstrip())
+    return "\n".join(lines)
+
+
+def print_recommendation(rec: Recommendation) -> None:
+    tag = f"  [{rec.tag}]" if rec.tag else ""
+    print(f"\n  > {rec.title}{tag}")
+    if rec.summary:
+        print(wrap(rec.summary, 4))
+    if rec.location:
+        print(wrap(f"Where to look: {rec.location}", 4))
+    for number, step in enumerate(rec.steps, 1):
+        print(wrap(f"{number}. {step}", 4, 7))
+
+
+def print_task_details(task: Task, score: Score, today: date) -> None:
+    print("\n" + "=" * LINE_WIDTH)
+    print(f"[{score.label}] {score.value}/100   id: {task.id}   "
+          f"status: {task.status}")
+    print(wrap(f"Task: {truncate(task.text, 300)}", 0, 6))
+    print(f"Categories: {', '.join(task.categories)}")
+    print(f"Your priority: {task.user_priority}")
+    if task.due:
+        print(f"Due: {task.due_date} ({describe_due(task.due, today)})")
+    else:
+        print("Due: not set")
+    if task.start:
+        slot_start = datetime.combine(task.due or today, task.start)
+        slot_end = slot_start + timedelta(minutes=effective_duration(task))
+        print(f"Time: {slot_start:%H:%M}-{slot_end:%H:%M} "
+              f"({effective_duration(task)} min)")
+    print("\nWhy this priority:")
+    for reason in score.reasons:
+        print(f"  - {reason}")
+    print("\nRecommended actions:")
+    for rec in generate_recommendations(task.text, task.categories):
+        print_recommendation(rec)
+    print("=" * LINE_WIDTH)
+
+
+class PriorityBot:
+    MODE_NAMES = {"1": "balanced", "2": "urgency", "3": "impact", "4": "speed"}
+    PRIORITY_CHOICES = {"1": "normal", "2": "high", "3": "critical", "4": "low"}
+
+    def __init__(self, store: TaskStore) -> None:
+        self.store = store
+        self.mode = "balanced"
+        self.actions = {
+            "1": self.add_task,
+            "2": self.view_ranked,
+            "3": self.view_agenda,
+            "4": self.programming_help,
+            "5": self.complete_task,
+            "6": self.edit_task,
+            "7": self.delete_task,
+            "8": self.change_mode,
+            "9": self.find_slot,
+            "10": self.view_all,
+        }
+
+    # ---------------------------------------------------------------- run --
+    def run(self) -> int:
+        print("=" * LINE_WIDTH)
+        print(f"  {APP_NAME} {VERSION} - programming & admin assistant")
+        print("  Rule-based | Local | Transparent | Nothing is executed")
+        print("=" * LINE_WIDTH)
+        while True:
+            self.print_menu()
+            try:
+                choice = ask("\nSelect: ")
+            except (UserExit, KeyboardInterrupt):
+                print()
+                break
+            if choice == "0":
+                break
+            action = self.actions.get(choice)
+            if action is None:
+                print("Invalid choice.")
+                continue
+            try:
+                action()
+            except KeyboardInterrupt:
+                print("\nCancelled.")
+            except UserExit:
+                break
+        print(f"\n{APP_NAME} closed. Data is saved in {self.store.path}.")
+        return 0
+
+    def print_menu(self) -> None:
+        pending = sum(1 for t in self.store.tasks if t.pending)
+        print(f"\nMAIN MENU   (mode: {self.mode} | pending tasks: {pending})")
+        print(" 1. Add a problem or task")
+        print(" 2. Ranked priorities")
+        print(" 3. Agenda and conflicts")
+        print(" 4. Programming help (paste an error)")
+        print(" 5. Mark a task completed")
+        print(" 6. Edit a task")
+        print(" 7. Delete a task")
+        print(" 8. Change priority mode")
+        print(" 9. Find a free time slot")
+        print("10. View all tasks")
+        print(" 0. Exit")
+
+    # ------------------------------------------------------------ helpers --
+    def pick_task(self, prompt: str) -> Optional[Task]:
+        task = self.store.find(ask(prompt))
+        if task is None:
+            print("No unique task matches that ID.")
+        return task
+
+    def _register(self, text: str, detected: When, assumed_today: bool = False) -> None:
+        """Shared flow: confirm detection, ask priority/overrides, save."""
+        today = date.today()
+        when = detected
+        if when.at and not when.day:
+            when = When(today, when.at, when.minutes)
+            assumed_today = True
+
+        print("\nDetected:")
+        print(f"  Categories : {', '.join(classify(text))}")
+        due_text = (f"{when.day.isoformat()} ({describe_due(when.day, today)})"
+                    + (" - assumed" if assumed_today else "")) if when.day else "none"
+        print(f"  Date       : {due_text}")
+        print(f"  Time       : {when.at.strftime('%H:%M') if when.at else 'none'}")
+
+        print("\nYour priority: 1) Normal  2) High  3) Critical  4) Low")
+        priority = self.PRIORITY_CHOICES.get(ask("Choose [1]: "), "normal")
+
+        raw = ask("Date/time override (e.g. 'friday 3pm', 2026-12-20 14:30)\n"
+                  "Enter = keep detected, 'none' = clear: ")
+        if raw.lower() in {"none", "clear", "no"}:
+            when = When(None, None, None)
+        elif raw:
+            override = parse_when(raw)
+            if override.day is None and override.at is None:
+                print("Could not understand that; keeping detected values.")
+            else:
+                when = When(override.day or when.day, override.at or when.at,
+                            when.minutes)
+
+        if when.at:
+            raw = ask("Duration (e.g. 45, 1.5h) [Enter = default]: ")
+            minutes = parse_minutes(raw) if raw else None
+            if raw and minutes is None:
+                print("Duration not understood; using the default.")
+            when = When(when.day or today, when.at, minutes or when.minutes)
+
+        task = create_task(self.store, text, priority, when)
+        self.store.tasks.append(task)
+        self.store.save()
+        print("\nTask registered.")
+        print_task_details(task, score_task(task, self.mode, today), today)
+
+    # ------------------------------------------------------------ actions --
+    def add_task(self) -> None:
+        text = ask("\nDescribe the problem or task:\n> ")
+        if not text:
+            print("Empty input rejected.")
+            return
+        self._register(text, parse_when(text))
+
+    def programming_help(self) -> None:
+        text = read_block(
+            "\nPaste the error, traceback or problem description.\n"
+            "Finish with an empty line (or type END):")
+        if not text:
+            print("Nothing to analyze.")
+            return
+        diagnoses = diagnose(text)
+        print("\n" + "=" * LINE_WIDTH)
+        print("PROGRAMMING DIAGNOSIS")
+        for rec in diagnoses or [PROGRAMMING_FALLBACK]:
+            print_recommendation(rec)
+        print("=" * LINE_WIDTH)
+        if ask("\nSave this as a task? [y/N]: ").lower() in {"y", "yes"}:
+            default = f"Fix: {diagnoses[0].title}" if diagnoses else "Fix programming issue"
+            title = ask(f"Task title [{default}]: ") or default
+            self._register(f"{title}\n{text}" if len(text) < 2000 else title,
+                           When(), False)
+
+    def view_ranked(self) -> None:
+        today = date.today()
+        ranked = rank_tasks(self.store.tasks, self.mode, today)
+        if not ranked:
+            print("\nNo pending tasks.")
+            return
+        print(f"\nRANKED PRIORITIES (mode: {self.mode})")
+        print(f"{'#':>2}  {'ID':<8} {'LEVEL':<8} {'SCORE':>5}  {'DUE':<10}  TASK")
+        for index, (task, score) in enumerate(ranked, 1):
+            print(f"{index:>2}  {task.id:<8} {score.label:<8} {score.value:>5}  "
+                  f"{task.due_date or '-':<10}  {truncate(task.text, 34)}")
+        choice = ask("\nDetails: number or ID (Enter to go back): ")
+        if not choice:
+            return
+        if choice.isdigit() and 1 <= int(choice) <= len(ranked):
+            task, score = ranked[int(choice) - 1]
+        else:
+            task = self.store.find(choice)
+            if task is None:
+                print("No unique task matches that.")
+                return
+            score = score_task(task, self.mode, today)
+        print_task_details(task, score, today)
+
+    def view_agenda(self) -> None:
+        today = date.today()
+        dated: dict[date, list[Task]] = {}
+        undated = 0
+        for task in self.store.tasks:
+            if not task.pending:
+                continue
+            if task.due:
+                dated.setdefault(task.due, []).append(task)
+            else:
+                undated += 1
+
+        print("\n" + "=" * LINE_WIDTH)
+        print("AGENDA")
+        if not dated:
+            print("  No scheduled tasks.")
+        for day in sorted(dated):
+            tag = "OVERDUE" if day < today else describe_due(day, today)
+            print(f"\n{day:%a %Y-%m-%d}  ({tag})")
+            for task in sorted(dated[day], key=lambda t: t.start_time or "99:99"):
+                score = score_task(task, self.mode, today)
+                if task.start:
+                    end = (datetime.combine(day, task.start)
+                           + timedelta(minutes=effective_duration(task)))
+                    when = f"{task.start:%H:%M}-{end:%H:%M}"
+                else:
+                    when = "  all day  "
+                print(f"  {when:<11} [{score.label:<8}] "
+                      f"{truncate(task.text, 38)} ({task.id})")
+        if undated:
+            print(f"\n{undated} pending task(s) have no date (see ranked list).")
+
+        print("\nCONFLICTS")
+        conflicts = find_conflicts(self.store.tasks)
+        if conflicts:
+            for conflict in conflicts:
+                print(wrap(f"! {conflict.describe()}", 0, 2))
+        else:
+            print("  None. No overlaps or tight gaps found.")
+        print("=" * LINE_WIDTH)
+
+    def complete_task(self) -> None:
+        task = self.pick_task("\nTask ID to complete: ")
+        if task is None:
+            return
+        task.status = STATUS_COMPLETED
+        task.completed_at = datetime.now().isoformat(timespec="seconds")
+        self.store.save()
+        print(f"Completed: {truncate(task.text, 50)}")
+
+    def edit_task(self) -> None:
+        task = self.pick_task("\nTask ID to edit: ")
+        if task is None:
+            return
+        print("Press Enter to keep the current value.")
+
+        text = ask(f"Text [{truncate(task.text, 50)}]: ")
+        if text:
+            task.text = text
+            task.categories = classify(text)
+
+        priority = ask(f"Priority low/normal/high/critical [{task.user_priority}]: ").lower()
+        if priority in USER_PRIORITY_BONUS:
+            task.user_priority = priority
+        elif priority:
+            print("Unknown priority; kept.")
+
+        raw = ask(f"Due date [{task.due_date or 'none'}] ('none' clears): ")
+        if raw.lower() == "none":
+            task.due_date = None
+        elif raw:
+            day = parse_when(raw).day
+            if day:
+                task.due_date = day.isoformat()
+            else:
+                print("Date not understood; kept.")
+
+        raw = ask(f"Start time [{task.start_time or 'none'}] ('none' clears): ")
+        if raw.lower() == "none":
+            task.start_time = None
+        elif raw:
+            at = parse_when(raw).at
+            if at:
+                task.start_time = at.strftime("%H:%M")
+            else:
+                print("Time not understood; kept.")
+
+        raw = ask(f"Duration in minutes [{task.duration_min or 'default'}] "
+                  "('none' resets): ")
+        if raw.lower() == "none":
+            task.duration_min = None
+        elif raw:
+            minutes = parse_minutes(raw)
+            if minutes:
+                task.duration_min = minutes
+            else:
+                print("Duration not understood; kept.")
+
+        self.store.save()
+        print("Task updated.")
+
+    def delete_task(self) -> None:
+        task = self.pick_task("\nTask ID to delete: ")
+        if task is None:
+            return
+        if ask(f"Delete '{truncate(task.text, 40)}'? [y/N]: ").lower() in {"y", "yes"}:
+            self.store.tasks.remove(task)
+            self.store.save()
+            print("Deleted.")
+        else:
+            print("Kept.")
+
+    def change_mode(self) -> None:
+        print("\n1. Balanced   2. Urgency first   3. Impact first   4. Speed first")
+        mode = self.MODE_NAMES.get(ask("Choose: "))
+        if mode:
+            self.mode = mode
+            print(f"Priority mode set to: {mode}")
+        else:
+            print("Invalid selection.")
+
+    def find_slot(self) -> None:
+        raw = ask("\nWhich day? (e.g. tomorrow, friday, 2026-12-20) [today]: ")
+        day = parse_when(raw).day if raw else date.today()
+        if day is None:
+            print("Date not understood.")
+            return
+        minutes = parse_minutes(ask("Needed time (e.g. 45, 1.5h) [60]: ") or "60")
+        if minutes is None:
+            print("Duration not understood.")
+            return
+        slots = find_free_slots(self.store.tasks, day, minutes)
+        print(f"\nFree slots on {day:%a %Y-%m-%d} "
+              f"({WORKDAY_START:%H:%M}-{WORKDAY_END:%H:%M}, at least {minutes} min):")
+        if not slots:
+            print("  None. Try another day.")
+        for begin, end in slots:
+            print(f"  {begin:%H:%M}-{end:%H:%M}")
+
+    def view_all(self) -> None:
+        if not self.store.tasks:
+            print("\nNo tasks yet.")
+            return
+        print(f"\n{'ID':<8} {'STATUS':<10} {'DUE':<10} {'TIME':<5}  TASK")
+        for task in sorted(self.store.tasks,
+                           key=lambda t: (not t.pending, t.due_date or "9999")):
+            print(f"{task.id:<8} {task.status:<10} {task.due_date or '-':<10} "
+                  f"{task.start_time or '-':<5}  {truncate(task.text, 36)}")
+
+
+# ============================================================================
+# 10. ENTRY POINT
+# ============================================================================
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="prioritybot", description=f"{APP_NAME} {VERSION}")
+    parser.add_argument("--data", type=Path, default=DEFAULT_DATA_FILE,
+                        help="path of the JSON data file "
+                             f"(default: {DEFAULT_DATA_FILE})")
+    parser.add_argument("--version", action="version",
+                        version=f"{APP_NAME} {VERSION}")
+    # parse_known_args: ignore extra arguments injected by Jupyter/Colab
+    # (e.g. "-f kernel.json") instead of exiting with an error.
+    args, _unknown = parser.parse_known_args(argv)
+    return args
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    return PriorityBot(TaskStore(args.data)).run()
+
+
+def _in_notebook() -> bool:
+    return "ipykernel" in sys.modules or "google.colab" in sys.modules
+
+
+if __name__ == "__main__":
+    exit_code = main()
+    if not _in_notebook():  # sys.exit would raise SystemExit inside Jupyter
+        sys.exit(exit_code)
